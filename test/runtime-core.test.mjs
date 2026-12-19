@@ -17,7 +17,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function fixture(t) {
   const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'codex-runtime-')));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  // Windows keeps a folder busy for a moment after the last process in it has ended.
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   const request = { prompt: 'Do a thing', mode: 'ask', cwd: dir, dirs: [], timeout_ms: 15_000 };
   const options = { launch, max_output_chars: 10_000, env: { ...process.env, FAKE_CODEX_SCENARIO: 'ok', FAKE_CODEX_LOG: join(dir, 'calls.jsonl') } };
   const calls = async () => (await fs.readFile(options.env.FAKE_CODEX_LOG, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
@@ -310,6 +311,8 @@ test('store: a new job owns its conversation once Codex names it; edit jobs lock
   assert.equal(locks('edit', a).filter((n) => locks('edit', b).includes(n)).length, 1);
   assert.equal(locks('ask', a).length, 1);
   assert.equal(locks('plan', a).length, 0);
+  await store.cancel(running.job_id);
+  assert.equal((await store.wait(running.job_id, { wait_ms: 10_000 })).state, 'cancelled');
 });
 
 test('store: a job cancelled before Codex starts never starts it', async (t) => {

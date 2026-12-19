@@ -13,8 +13,11 @@ Node.js 18+, ESM, no dependencies, JSON-RPC 2.0 over newline-delimited stdio.
   runs reject (`status: "failed"`, `exit_code: null`). With it, the sandbox answers directly
   (`aggregated_output: "Command denied by sandbox"`).
 - `--sandbox read-only` blocks shell writes and `apply_patch`, including in `--add-dir` directories.
-- `--sandbox workspace-write` allows writes in `--cd` and `--add-dir` directories; it blocks writes
-  elsewhere, DNS/network, and `git commit` (`.git` is protected).
+- `--sandbox workspace-write` allows writes in `--cd`, `--add-dir`, and system temp directories
+  (`/tmp`, `$TMPDIR`); it blocks writes elsewhere, DNS/network, and `git commit` (`.git` is
+  protected). For `edit` with `workspace-write`, the server passes
+  `-c sandbox_workspace_write.network_access=false -c sandbox_workspace_write.writable_roots=[]` so
+  user Codex config cannot widen it unless `danger-full-access` is set.
 - `codex exec <flags> resume <id> -` honours `--sandbox` and `--cd` placed before `resume`. The sandbox
   can be widened (plan -> edit) and narrowed again on the same conversation.
 - MCP servers from the user's Codex config run outside the sandbox. With approvals off, a tool annotated
@@ -49,7 +52,12 @@ Common flags: `exec --json --color never --skip-git-repo-check --sandbox <s> --c
   keeps it as `implementation_plan.md`, and `text` is left empty so the plan is not returned twice.
 - No plan continuation: a denied command does not end a Codex run.
 - No `background_aborted` reason and no Windows prompt-length limit.
-- `ask` keeps the workspace lock so that `changes` is not blamed on a neighbouring `edit` job.
+- `edit` refuses any `cwd` or `dirs` overlapping the state directory or Codex home. Do not keep
+  `CODEXCLI_MCP_STATE_DIR` in a temp directory, because `edit` jobs can write there.
+- `timeout_ms` covers the Codex run, with git snapshots before and after it on top.
+- `denied_actions` covers commands and MCP tool calls (not patches).
+- `ask` keeps the workspace lock so that `changes` is not blamed on a neighbouring `edit` job; jobs
+  in different folders of one git repository can still appear in each other's `changes`.
 
 ## Job state
 
@@ -59,7 +67,9 @@ Common flags: `exec --json --color never --skip-git-repo-check --sandbox <s> --c
 `<state>/locks/` holds conversation and workspace locks, `<state>/idem/` the idempotency keys.
 
 The supervisor (`lib/supervisor.mjs <job-dir>`) is detached: an MCP disconnect never cancels a job. A job
-whose heartbeat is older than 30 s and whose process is gone is reported as `interrupted`.
+whose heartbeat is older than 30 s and whose process is gone is reported as `interrupted` (on POSIX,
+recovery kills the recorded `codex_pid` if it still matches `codex` + `exec --json`; on Windows, a
+Codex process can outlive a crashed supervisor).
 
 ## Modules
 

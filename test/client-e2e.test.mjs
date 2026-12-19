@@ -182,7 +182,7 @@ test('validation errors come back in-band', async () => {
 // environment, that reconnects mid-job: roughly how Hermes Agent drives the server.
 test('text-only client with a filtered environment: plan, poll, reconnect, continue', async () => {
   const text = (r) => r.content.map((c) => c.text).join('\n');
-  let s = startServer({ FAKE_CODEX_RESPONSE: '# Implementation plan' }, { baseEnv: filteredEnv() });
+  let s = startServer({ FAKE_CODEX_SCENARIO: 'slow', FAKE_CODEX_DELAY_MS: '1500', FAKE_CODEX_RESPONSE: '# Implementation plan' }, { baseEnv: filteredEnv() });
   const { stateDir, cwd } = s;
   let id;
   try {

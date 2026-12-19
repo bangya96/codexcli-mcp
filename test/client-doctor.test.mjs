@@ -33,6 +33,7 @@ test('healthy setup passes', async () => {
   const r = await run();
   assert.equal(r.ok, true);
   assert.ok(r.checks.every((c) => c.status === 'ok'), formatDoctor(r));
+  assert.match(check(r, 'edit sandbox').detail, /system temp.*network.*extra writable roots/i);
 });
 
 test('an old version, a missing codex home and a wide edit sandbox only warn', async () => {

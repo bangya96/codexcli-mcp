@@ -7,7 +7,7 @@ It lets Claude Code, Hermes Agent or any other MCP client hand work to Codex in 
 |---|---|---|
 | `plan` | Read and search the workspace, then return an implementation plan | Codex's `read-only` sandbox |
 | `ask` | Read the workspace and answer a question | Codex's `read-only` sandbox |
-| `edit` | Change files in the workspace and run commands | Codex's `workspace-write` sandbox: no writes elsewhere, no network, no git commits ([can be widened](#edit-sandbox)) |
+| `edit` | Change files in the workspace and run commands | Codex's `workspace-write` sandbox: workspace and system temp directories only; network and extra Codex-config writable roots forced off, no git commits ([can be widened](#edit-sandbox)) |
 
 On top of that: background jobs that survive client disconnects, file-change detection, quota checks,
 a completion-wake hook for Claude Code, and a `doctor` command.
@@ -136,7 +136,7 @@ mcp_servers:
 Run parameters: `prompt` (required), `mode` (`plan` / `ask` / `edit`, default `ask`), `model`,
 `effort` (`low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `persistent`, depending on the model),
 `cwd` (absolute), `dirs` (extra absolute dirs: writable in `edit`, read-only otherwise),
-`conversation_id`, `timeout_ms` (10 s to 2 h, default 20 min), `idempotency_key`.
+`conversation_id`, `timeout_ms` (10 s to 2 h, default 20 min; covers the Codex run, with git snapshots before and after it on top), `idempotency_key`.
 
 The inline wait is capped at 90 s because MCP clients such as Claude Code give up on a tool call after
 roughly 120 s. Jobs keep running regardless; collect them with `codex_wait` or `codex_status`.
@@ -150,8 +150,9 @@ A finished job reports `state` (`done`, `failed`, `cancelled`) and, when it fail
 - `plan` jobs return `plan` (`path`, `content`, `truncated`). The plan is also saved as
   `implementation_plan.md` in the job directory until the job is cleaned up (24 hours by default).
 - `ask` and `edit` jobs include `changes`: the files that changed during the run (via git), or `null`
-  when that could not be checked.
-- `denied_actions` lists commands, patches and MCP tool calls Codex refused.
+  when that could not be checked (it needs git 2.31 or newer). Jobs in different folders of one git
+  repository can appear in each other's `changes`.
+- `denied_actions` lists commands and MCP tool calls Codex refused (not patches).
 - `partial: true` means Codex did not finish its turn. A timed-out job can be continued with its
   `conversation_id`.
 
@@ -165,20 +166,28 @@ A finished job reports `state` (`done`, `failed`, `cancelled`) and, when it fail
   `CODEXCLI_MCP_CODEX_HOME` at a separate Codex home.
 - Read-only still means Codex can **read** everything your user account can, and send it to OpenAI. Be
   careful with repositories you do not trust: text in them can try to steer the job.
-- The calling agent chooses `cwd` and `dirs`, and an `edit` job can write in all of them.
-- Only one `ask` or `edit` job runs per directory, and one job per conversation, at a time. `plan` jobs
-  can run next to them.
-- Prompts and Codex output are stored in the job state directory (readable only by you) for 24 hours. Codex also keeps its
-  own session files under `~/.codex`.
+- The calling agent chooses `cwd` and `dirs`, and an `edit` job can write in all of them as well as
+  the system temp directories (`/tmp`, `$TMPDIR`, Windows temp). `edit` refuses any `cwd` or `dirs`
+  overlapping the state directory or Codex home.
+- An `edit` job in this server's own folder can change the server. Review the diff before you restart it.
+- Only one `ask` or `edit` job runs per overlapping directory tree, and one job per conversation, at
+  a time. `plan` jobs can run next to them.
+- Prompts and Codex output are stored in the job state directory (readable only by you) for 24 hours.
+  Do not keep `CODEXCLI_MCP_STATE_DIR` in a temp directory, because `edit` jobs can write there.
+  Codex also keeps its own session files under `~/.codex`.
+- On Windows, a Codex process can outlive a crashed supervisor (on POSIX, recovery verifies and kills
+  it).
 - Use your own account for your own work, within OpenAI's terms. Do not use this to resell or share
   access.
 
 ### Edit sandbox
 
-By default an `edit` job cannot reach the network or commit to git, so `npm install` and `git commit`
-fail inside it. If you need them, set `CODEXCLI_MCP_EDIT_SANDBOX=danger-full-access` on the server.
-Edit jobs can then do anything your user account can do. It is a server setting on purpose: the
-calling agent cannot turn it on by itself. `plan` and `ask` are not affected.
+By default (`workspace-write`) an `edit` job cannot reach the network or commit to git, so `npm install`
+and `git commit` fail inside it. The server keeps it that way even if your Codex config allows network
+access or extra writable roots. If you need full access, set
+`CODEXCLI_MCP_EDIT_SANDBOX=danger-full-access` on the server. Edit jobs can then do anything your
+user account can do. It is a server setting on purpose: the calling agent cannot turn it on by
+itself. `plan` and `ask` are not affected.
 
 ## Configuration
 
@@ -187,7 +196,7 @@ calling agent cannot turn it on by itself. `plan` and `ask` are not affected.
 | `CODEXCLI_MCP_CODEX_PATH` | auto | Path to the codex binary |
 | `CODEXCLI_MCP_CODEX_HOME` | `CODEX_HOME` or `~/.codex` | Codex home (sign-in, config, sessions) for the jobs |
 | `CODEXCLI_MCP_EDIT_SANDBOX` | `workspace-write` | Sandbox for `edit`: `workspace-write` or `danger-full-access` |
-| `CODEXCLI_MCP_STATE_DIR` | `~/.local/state/codexcli-mcp`, Windows `%LOCALAPPDATA%\codexcli-mcp` | Job state |
+| `CODEXCLI_MCP_STATE_DIR` | `~/.local/state/codexcli-mcp`, Windows `%LOCALAPPDATA%\codexcli-mcp` | Job state (do not place in a temp directory; `edit` jobs can write there) |
 | `CODEXCLI_MCP_DEFAULT_MODEL` | Codex's default | Model id used when a run names none |
 | `CODEXCLI_MCP_TIMEOUT_MS` | `1200000` | Default job timeout |
 | `CODEXCLI_MCP_SYNC_WAIT_MS` | `90000` | Inline wait cap for `codex_run_sync` / `codex_wait` |

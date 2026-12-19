@@ -21,8 +21,10 @@ codexcli server's `codex_*` tools.
 | Implement an **approved** plan, or a change the user explicitly asked Codex to make | `edit` |
 
 - `plan` and `ask` run in a read-only sandbox.
-- `edit` writes only in `cwd` and `dirs`. Unless the owner widened the sandbox, it has no network and
-  cannot commit: install packages and commit yourself, outside the job.
+- `edit` writes in `cwd`, `dirs`, and system temp directories, and refuses the state directory and
+  Codex home (do not keep `CODEXCLI_MCP_STATE_DIR` in a temp directory). Unless the owner set
+  `danger-full-access`, the server forces network off and ignores extra writable roots from Codex
+  config, and commits are blocked: install packages and commit yourself, outside the job.
 
 ## Plan-first workflow (default for anything non-trivial)
 
@@ -56,10 +58,14 @@ from the user always wins.
   before starting.
 - `quota_exhausted`: report the reset time from `codex_usage`. Do not retry until then.
 - `auth_required`: the user must run `codex login`. Do not retry.
-- `timeout`: continue the same `conversation_id` with a longer `timeout_ms` if the work is useful.
-- `denied_actions`: what Codex refused to do. If an `edit` job needed it, do that step yourself or ask
-  the user; do not work around the sandbox.
-- `busy_workspace`: another ask/edit job is running in that directory; wait for it or cancel it.
+- `timeout`: `timeout_ms` covers the Codex run (with git snapshots before and after it on top).
+  Continue the same `conversation_id` with a longer `timeout_ms` if the work is useful.
+- `denied_actions`: commands and MCP tool calls (not patches) Codex refused. If an `edit` job needed
+  one, do that step yourself or ask the user; do not work around the sandbox.
+- `changes`: jobs in different folders of one git repository can appear in each other's `changes`.
+- `busy_workspace`: another ask/edit job is running in that or an overlapping directory; wait for it
+  or cancel it.
+- On Windows, a Codex process can outlive a crashed supervisor.
 
 ## Waiting
 

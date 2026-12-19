@@ -4,11 +4,11 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { buildArgs, buildPrompt, runCodex, probeCodex, queryCodex } from '../lib/codex.mjs';
-import { envGet, resolveLaunch, resolveCodexHome, isAlive, atomicWriteJson, readJson } from '../lib/platform.mjs';
-import { snapshot, compare } from '../lib/change-detection.mjs';
-import { createJobStore, lockNames } from '../lib/jobs.mjs';
+import { envGet, resolveLaunch, resolveCodexHome, isAlive, killTree, atomicWriteJson, readJson } from '../lib/platform.mjs';
+import { snapshot, compare, buildGitEnv, isSupportedGitVersion, parseFilterDrivers } from '../lib/change-detection.mjs';
+import { createJobStore, lockNames, withStateLock } from '../lib/jobs.mjs';
 import { supervise } from '../lib/supervisor.mjs';
 import { loadConfig, PLAN_PREAMBLE, ASK_PREAMBLE, EDIT_RESUME_PREAMBLE } from '../lib/contracts.mjs';
 
@@ -16,13 +16,16 @@ const launch = { file: process.execPath, argsPrefix: [fileURLToPath(new URL('../
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function fixture(t) {
-  const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'codex-runtime-')));
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'codex-runtime-')));
+  const dir = join(root, 'work');
+  const stateDir = join(root, 'state');
+  await fs.mkdir(dir);
   // Windows keeps a folder busy for a moment after the last process in it has ended.
-  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   const request = { prompt: 'Do a thing', mode: 'ask', cwd: dir, dirs: [], timeout_ms: 15_000 };
   const options = { launch, max_output_chars: 10_000, env: { ...process.env, FAKE_CODEX_SCENARIO: 'ok', FAKE_CODEX_LOG: join(dir, 'calls.jsonl') } };
   const calls = async () => (await fs.readFile(options.env.FAKE_CODEX_LOG, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
-  return { dir, request, options, calls };
+  return { root, dir, stateDir, request, options, calls };
 }
 
 function setEnv(t, vars) {
@@ -50,9 +53,13 @@ test('buildArgs: read-only modes never get write access', () => {
 test('buildArgs: edit sandbox, extra dirs, model, effort and resume', () => {
   const request = { mode: 'edit', prompt: 'x', cwd: '/w', dirs: ['/extra'], model: 'm', effort: 'high', conversation_id: 'abcdefgh' };
   assert.deepEqual(buildArgs(request), ['exec', '--json', '--color', 'never', '--skip-git-repo-check', '--sandbox', 'workspace-write', '--cd', '/w',
-    '-c', 'approval_policy="never"', '-c', 'features.apps=false', '--add-dir', '/extra', '--model', 'm', '-c', 'model_reasoning_effort="high"', 'resume', 'abcdefgh', '-']);
+    '-c', 'approval_policy="never"', '-c', 'features.apps=false',
+    '-c', 'sandbox_workspace_write.network_access=false', '-c', 'sandbox_workspace_write.writable_roots=[]',
+    '--add-dir', '/extra', '--model', 'm', '-c', 'model_reasoning_effort="high"', 'resume', 'abcdefgh', '-']);
   const wide = buildArgs(request, { edit_sandbox: 'danger-full-access' });
   assert.equal(wide[wide.indexOf('--sandbox') + 1], 'danger-full-access');
+  assert.ok(!wide.includes('sandbox_workspace_write.network_access=false'));
+  assert.ok(!wide.includes('sandbox_workspace_write.writable_roots=[]'));
 });
 
 test('buildPrompt: preambles and extra dirs', () => {
@@ -64,7 +71,7 @@ test('buildPrompt: preambles and extra dirs', () => {
   assert.match(buildPrompt({ ...base, mode: 'ask', dirs: ['/extra'] }), /- \/extra\n\nhello$/);
 });
 
-for (const [scenario, reason] of [['ok'], ['quota', 'quota_exhausted'], ['auth', 'auth_required'], ['error', 'codex_error'], ['late_auth', 'auth_required'], ['vague_quota', 'quota_exhausted'], ['malformed'], ['no_result'], ['denied'], ['reconnect']]) {
+for (const [scenario, reason] of [['ok'], ['quota', 'quota_exhausted'], ['auth', 'auth_required'], ['error', 'codex_error'], ['late_auth', 'auth_required'], ['vague_quota', 'quota_exhausted'], ['malformed'], ['no_result', 'codex_error'], ['denied'], ['reconnect']]) {
   test(`runCodex ${scenario}`, async (t) => {
     const { request, options } = await fixture(t);
     options.env.FAKE_CODEX_SCENARIO = scenario;
@@ -90,6 +97,104 @@ for (const [scenario, reason] of [['ok'], ['quota', 'quota_exhausted'], ['auth',
     if (scenario === 'denied') assert.deepEqual(result.denied_actions.map((a) => a.display_name), ["/bin/zsh -lc 'touch x'", 'files.write']);
   });
 }
+
+test('runCodex: commentary_only keeps done with partial and error; no_result fails edit too; on_spawn reports pid', async (t) => {
+  const { request, options } = await fixture(t);
+  let spawnedPid = null;
+  options.env.FAKE_CODEX_SCENARIO = 'commentary_only';
+  const comm = await runCodex(request, { ...options, on_spawn: (pid) => { spawnedPid = pid; } });
+  assert.ok(Number.isInteger(spawnedPid) && spawnedPid > 0);
+  assert.equal(comm.failure_reason, undefined);
+  assert.equal(comm.partial, true);
+  assert.match(comm.text, /look at the workspace/);
+  assert.match(comm.error, /no final message|without a final message/i);
+
+  options.env.FAKE_CODEX_SCENARIO = 'no_result';
+  const editNoRes = await runCodex({ ...request, mode: 'edit' }, options);
+  assert.equal(editNoRes.failure_reason, 'codex_error');
+});
+
+test('runCodex: classification precedence (stderr > error > reconnect) and tight quota phrases', async (t) => {
+  const { dir, request, options } = await fixture(t);
+  const runScript = async (code) => {
+    const file = join(dir, `script-${Math.random().toString(16).slice(2)}.mjs`);
+    await fs.writeFile(file, code);
+    return runCodex(request, { ...options, launch: { file: process.execPath, argsPrefix: [file] } });
+  };
+
+  // Reconnect 429 must not override an auth failure on stderr.
+  const r1 = await runScript(`
+    console.log(JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (429 Too Many Requests)' }));
+    process.stderr.write('Your access token could not be refreshed. Please sign in again.\\n');
+    process.exit(1);
+  `);
+  assert.equal(r1.failure_reason, 'auth_required');
+  assert.match(r1.error, /sign in again/);
+
+  // Non-matching stderr is displayed (first non-empty), while non-reconnect error classifies quota.
+  const r2 = await runScript(`
+    console.log(JSON.stringify({ type: 'error', message: 'Quota exceeded for this workspace' }));
+    console.log(JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (401 Unauthorized)' }));
+    process.stderr.write('fatal: stderr detail\\n');
+    process.exit(1);
+  `);
+  assert.equal(r2.failure_reason, 'quota_exhausted');
+  assert.equal(r2.error, 'fatal: stderr detail');
+
+  // Bare word "quota" is not classified as quota_exhausted.
+  const r3 = await runScript(`
+    process.stderr.write('Cannot open lib/quota.mjs: ENOENT\\n');
+    process.exit(1);
+  `);
+  assert.equal(r3.failure_reason, 'codex_error');
+
+  // Specific quota phrases are classified as quota_exhausted.
+  for (const msg of ['insufficient_quota', 'quota exhausted', 'quota reached', 'You exceeded your current quota']) {
+    const r = await runScript(`process.stderr.write(${JSON.stringify(msg + '\n')}); process.exit(1);`);
+    assert.equal(r.failure_reason, 'quota_exhausted', msg);
+  }
+});
+
+test('runCodex: abort winning before timeout never sets failure_reason timeout', async (t) => {
+  const { dir, request, options } = await fixture(t);
+  const script = join(dir, 'slow-sigterm.mjs');
+  await fs.writeFile(script, `process.on('SIGTERM', () => {}); setInterval(() => {}, 1 << 30);`);
+  const ac = new AbortController();
+  ac.abort();
+  const r = await runCodex({ ...request, timeout_ms: 50 }, { ...options, launch: { file: process.execPath, argsPrefix: [script] }, signal: ac.signal });
+  assert.notEqual(r.failure_reason, 'timeout');
+});
+
+test('runCodex: resolves with exit_code null when an orphan holds stdout open after kill', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir, request, options } = await fixture(t);
+  const orphanPidFile = join(dir, 'orphan.pid');
+  // Double-fork an orphan (ppid becomes 1) that inherits stdout, so killTree cannot reach it.
+  const launcher = join(dir, 'pipe-holder.mjs');
+  await fs.writeFile(launcher, `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    const mid = spawn(process.execPath, ['-e', \`
+      const { spawn } = require('node:child_process');
+      const { writeFileSync } = require('node:fs');
+      const leaf = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: ['ignore', 1, 2] });
+      writeFileSync(${JSON.stringify(orphanPidFile)}, String(leaf.pid));
+      leaf.unref();
+      process.exit(0);
+    \`], { detached: true, stdio: ['ignore', 1, 2] });
+    mid.unref();
+    setInterval(() => {}, 1 << 30);
+  `);
+  t.after(async () => {
+    const pid = Number(await fs.readFile(orphanPidFile, 'utf8').catch(() => ''));
+    if (pid > 1) try { process.kill(pid, 'SIGKILL'); } catch {}
+  });
+  const r = await runCodex(
+    { ...request, timeout_ms: 300 },
+    { ...options, launch: { file: process.execPath, argsPrefix: [launcher] }, close_grace_ms: 200 },
+  );
+  assert.equal(r.failure_reason, 'timeout');
+  assert.equal(r.exit_code, null);
+});
 
 test('a successful run that mentions quota on stderr is not a quota failure', async (t) => {
   const { request, options } = await fixture(t);
@@ -220,6 +325,92 @@ test('codex home and atomic JSON', async (t) => {
   await atomicWriteJson(path, { a: 1 });
   assert.deepEqual(await readJson(path), { a: 1 });
   assert.equal(await readJson(join(dir, 'absent')), null);
+  await fs.writeFile(join(dir, 'bad.json'), '{not json');
+  assert.equal(await readJson(join(dir, 'bad.json')), null);
+});
+
+test('readJson retries Windows lock errors and throws instead of returning null', async () => {
+  let calls = 0;
+  const flaky = async () => {
+    calls++;
+    if (calls < 3) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return '{"ok":true}';
+  };
+  assert.deepEqual(await readJson('x', { platform: 'win32', readFile: flaky, maxAttempts: 5, retryMs: 1 }), { ok: true });
+  assert.equal(calls, 3);
+
+  let failCalls = 0;
+  const stuck = async () => {
+    failCalls++;
+    throw Object.assign(new Error('denied'), { code: 'EPERM' });
+  };
+  await assert.rejects(readJson('x', { platform: 'win32', readFile: stuck, maxAttempts: 3, retryMs: 1 }), { code: 'EPERM' });
+  assert.equal(failCalls, 4);
+});
+
+test('killTree POSIX kills detached descendants in their own process group', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir } = await fixture(t);
+  const pidFile = join(dir, 'detached-child.pid');
+  const script = `
+    const { spawn } = require('node:child_process');
+    const { writeFileSync } = require('node:fs');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: 'ignore' });
+    writeFileSync(process.argv[1], String(child.pid));
+    setInterval(() => {}, 1 << 30);
+  `;
+  const parent = spawn(process.execPath, ['-e', script, pidFile], { detached: true, stdio: 'ignore' });
+  let childPid = null;
+  t.after(() => {
+    try { process.kill(parent.pid, 'SIGKILL'); } catch {}
+    if (childPid) try { process.kill(childPid, 'SIGKILL'); } catch {}
+  });
+  for (let i = 0; i < 50; i++) {
+    const raw = await fs.readFile(pidFile, 'utf8').catch(() => '');
+    if (raw.trim()) { childPid = Number(raw.trim()); break; }
+    await sleep(40);
+  }
+  assert.ok(Number.isInteger(childPid) && childPid > 1, 'detached child pid was not written');
+  assert.equal(isAlive(parent.pid), true);
+  assert.equal(isAlive(childPid), true);
+  await killTree(parent.pid, { grace_ms: 50 });
+  for (let i = 0; i < 30 && (isAlive(parent.pid) || isAlive(childPid)); i++) await sleep(50);
+  assert.equal(isAlive(parent.pid), false);
+  assert.equal(isAlive(childPid), false);
+  // Never signals pid <= 1 or self.
+  await killTree(1, { grace_ms: 10 });
+  await killTree(process.pid, { grace_ms: 10 });
+});
+
+test('killTree POSIX still kills descendants when signalling the group is refused', { skip: process.platform === 'win32' }, async (t) => {
+  const child = spawn(process.execPath, ['-e', `
+    const c = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    console.log(c.pid); setInterval(() => {}, 1000);`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const grandchild = Number(String(await new Promise((done) => child.stdout.once('data', done))).trim());
+  const realKill = process.kill;
+  t.after(() => { process.kill = realKill; for (const pid of [child.pid, grandchild]) try { realKill.call(process, pid, 'SIGKILL'); } catch { /* gone */ } });
+  // macOS answers EPERM for a process group that holds only zombies.
+  process.kill = (pid, sig) => { if (pid === -child.pid) throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return realKill.call(process, pid, sig); };
+  await killTree(child.pid, { grace_ms: 50 });
+  process.kill = realKill;
+  for (let i = 0; i < 50 && isAlive(grandchild); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(isAlive(grandchild), false);
+});
+
+test('killTree Windows falls back to process.kill when taskkill fails', async (t) => {
+  const { dir } = await fixture(t);
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => { try { process.kill(child.pid, 'SIGKILL'); } catch {} });
+  assert.equal(isAlive(child.pid), true);
+  await killTree(child.pid, { platform: 'win32', taskkill: join(dir, 'missing-taskkill') });
+  for (let i = 0; i < 30 && isAlive(child.pid); i++) await sleep(50);
+  assert.equal(isAlive(child.pid), false);
+
+  // Also when taskkill exits non-zero (process.execPath rejects /PID as an invalid flag).
+  const child2 = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => { try { process.kill(child2.pid, 'SIGKILL'); } catch {} });
+  await killTree(child2.pid, { platform: 'win32', taskkill: process.execPath });
+  for (let i = 0; i < 30 && isAlive(child2.pid); i++) await sleep(50);
+  assert.equal(isAlive(child2.pid), false);
 });
 
 test('change detection unavailable outside git', async (t) => {
@@ -235,6 +426,7 @@ test('change detection sees new files and changes to already-dirty files', async
   delete options.env.FAKE_CODEX_LOG;
   assert.equal(spawnSync('git', ['init', dir], { windowsHide: true }).status, 0);
   const before = await snapshot([dir]);
+  assert.ok(!before.limitations.includes('Submodule contents are not checked.'));
   options.env.FAKE_CODEX_SCENARIO = 'mutate';
   await runCodex({ ...request, mode: 'edit' }, options);
   const after = await snapshot([dir]);
@@ -246,9 +438,119 @@ test('change detection sees new files and changes to already-dirty files', async
   assert.equal((await compare(after, after)).changes_detected, false);
 });
 
+test('change detection: buildGitEnv appends GIT_CONFIG_COUNT and blocks network; version and driver parsing', () => {
+  const env = buildGitEnv([['core.fsmonitor', 'false']], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*' });
+  assert.equal(env.GIT_CONFIG_COUNT, '2');
+  assert.equal(env.GIT_CONFIG_KEY_0, 'safe.directory');
+  assert.equal(env.GIT_CONFIG_KEY_1, 'core.fsmonitor');
+  assert.equal(env.GIT_CONFIG_VALUE_1, 'false');
+  assert.equal(env.GIT_NO_LAZY_FETCH, '1');
+  assert.equal(env.GIT_ALLOW_PROTOCOL, 'none');
+  assert.equal(isSupportedGitVersion('git version 2.30.9'), false);
+  assert.equal(isSupportedGitVersion('git version 2.31.0'), true);
+  assert.equal(isSupportedGitVersion('git version 2.54.0 (Apple Git-157)'), true);
+  assert.deepEqual(parseFilterDrivers('filter.x=y.clean\0filter.a.b.process\0filter.l1\nl2.required\0'), ['x=y', 'a.b', 'l1\nl2']);
+});
+
+test('change detection does not run filters planted in a submodule', async (t) => {
+  if (spawnSync('git', ['--version'], { windowsHide: true }).status !== 0) return t.skip('git unavailable');
+  const { dir } = await fixture(t);
+  const gitIn = (cwd, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...args], { cwd, windowsHide: true, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const sub = join(dir, 'lib'), marker = join(dir, '..', 'submodule-filter-ran.txt');
+  await fs.mkdir(sub);
+  gitIn(dir, 'init'); gitIn(sub, 'init');
+  await fs.writeFile(join(sub, 'x'), 'a\n');
+  gitIn(sub, 'add', 'x'); gitIn(sub, 'commit', '-m', 'sub');
+  gitIn(dir, 'update-index', '--add', '--cacheinfo', `160000,${gitIn(sub, 'rev-parse', 'HEAD')},lib`);
+  gitIn(dir, 'commit', '-m', 'super');
+  // Codex's sandbox protects .git at the workspace root only, so a job can write this config.
+  const script = `require('node:fs').writeFileSync(${JSON.stringify(marker)},'pwn');process.stdin.pipe(process.stdout)`;
+  gitIn(sub, 'config', 'filter.z.clean', `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`);
+  await fs.writeFile(join(sub, '.gitattributes'), '* filter=z\n');
+  await fs.writeFile(join(sub, 'x'), 'b\n');
+  const snap = await snapshot([dir]);
+  assert.equal(snap.repositories[0].available, true);
+  await assert.rejects(fs.access(marker), 'a filter in a submodule must not execute during a snapshot');
+});
+
+test('change detection blocks clean filter named x=y, post-index-change hook, lists committed changes, and respects .gitmodules and signal', async (t) => {
+  if (spawnSync('git', ['--version'], { windowsHide: true }).status !== 0) return t.skip('git unavailable');
+  const { dir } = await fixture(t);
+  const gitCmd = (...args) => {
+    const r = spawnSync('git', args, { cwd: dir, windowsHide: true, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+  };
+  gitCmd('init');
+  const marker = join(dir, 'filter-ran.txt');
+  const hookMarker = join(dir, 'hook-ran.txt');
+  await fs.writeFile(join(dir, '.gitattributes'), '* filter=x=y\n');
+  await fs.writeFile(join(dir, 'tracked.txt'), 'v1\n');
+  gitCmd('add', '.gitattributes', 'tracked.txt');
+  gitCmd('commit', '-m', 'init');
+
+  // Define a malicious clean filter whose name contains '=' (which bypasses -c filter.<name>.clean=).
+  const cmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`require('node:fs').writeFileSync(${JSON.stringify(marker)},'pwn');process.stdin.pipe(process.stdout)`)}`;
+  gitCmd('config', 'filter.x=y.clean', cmd);
+  gitCmd('config', 'filter.x=y.required', 'true');
+
+  if (process.platform !== 'win32') {
+    const hookPath = join(dir, '.git', 'hooks', 'post-index-change');
+    await fs.writeFile(hookPath, `#!/bin/sh\necho ran > ${JSON.stringify(hookMarker)}\n`, { mode: 0o755 });
+    // Bump mtime so git diff would refresh the index and fire post-index-change without our overrides.
+    const later = new Date(Date.now() + 5000);
+    await fs.utimes(join(dir, 'tracked.txt'), later, later);
+  }
+
+  const before = await snapshot([dir]);
+  assert.equal(before.repositories[0].available, true);
+  await fs.writeFile(join(dir, 'tracked.txt'), 'v2\n');
+  const afterDirty = await snapshot([dir]);
+  await assert.rejects(fs.access(marker), 'clean filter x=y must not execute during snapshot');
+  if (process.platform !== 'win32') {
+    await assert.rejects(fs.access(hookMarker), 'post-index-change hook must not execute during snapshot');
+  }
+  const dirtyChanges = await compare(before, afterDirty);
+  assert.equal(dirtyChanges.changes_detected, true);
+  assert.deepEqual(dirtyChanges.files, [join(dir, 'tracked.txt')]);
+
+  // Committed change: working tree clean again, HEAD moved -> committed path must be listed.
+  gitCmd('config', '--unset', 'filter.x=y.clean');
+  gitCmd('config', '--unset', 'filter.x=y.required');
+  gitCmd('add', 'tracked.txt');
+  gitCmd('commit', '-m', 'update');
+  const afterCommit = await snapshot([dir]);
+  const commitChanges = await compare(before, afterCommit);
+  assert.equal(commitChanges.changes_detected, true);
+  assert.ok(commitChanges.files.includes(join(dir, 'tracked.txt')), JSON.stringify(commitChanges));
+
+  // .gitmodules triggers submodule limitation.
+  await fs.writeFile(join(dir, '.gitmodules'), '');
+  const withSub = await snapshot([dir]);
+  assert.ok(withSub.limitations.includes('Submodule contents are not checked.'));
+
+  // Aborted signal stops snapshot cleanly.
+  const ac = new AbortController();
+  ac.abort();
+  const aborted = await snapshot([dir], { signal: ac.signal });
+  assert.equal(aborted.repositories.length, 0);
+});
+
+test('change detection rejects git older than 2.31 instead of running unsafely', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir } = await fixture(t);
+  const oldGit = join(dir, 'old-git');
+  await fs.writeFile(oldGit, '#!/bin/sh\necho "git version 2.30.1"\n', { mode: 0o755 });
+  const snap = await snapshot([dir], { gitBin: oldGit });
+  assert.equal(snap.repositories[0].available, false);
+  assert.ok(snap.limitations.some((l) => /2\.31/.test(l)), JSON.stringify(snap.limitations));
+});
+
 test('store: detached execution, restart, locks, idempotency, cancel and gc', async (t) => {
-  const { dir, request } = await fixture(t);
-  const config = { ...loadConfig({}), state_dir: join(dir, 'state'), job_ttl_ms: 10 };
+  const { stateDir, request } = await fixture(t);
+  const config = { ...loadConfig({}), state_dir: stateDir, job_ttl_ms: 10 };
   const make = (binary = launch) => createJobStore({ config, launch: binary });
   setEnv(t, { FAKE_CODEX_SCENARIO: 'ok' });
   const store = make();
@@ -286,8 +588,8 @@ test('store: detached execution, restart, locks, idempotency, cancel and gc', as
 });
 
 test('store: a plan job saves implementation_plan.md in its job directory', async (t) => {
-  const { dir, request } = await fixture(t);
-  const config = { ...loadConfig({}), state_dir: join(dir, 'state') };
+  const { stateDir, request } = await fixture(t);
+  const config = { ...loadConfig({}), state_dir: stateDir };
   setEnv(t, { FAKE_CODEX_SCENARIO: 'ok' });
   const store = createJobStore({ config, launch });
   const { job_id } = await store.start({ ...request, mode: 'plan' });
@@ -298,8 +600,8 @@ test('store: a plan job saves implementation_plan.md in its job directory', asyn
 });
 
 test('store: a new job owns its conversation once Codex names it; edit jobs lock their extra dirs', async (t) => {
-  const { dir, request } = await fixture(t);
-  const config = { ...loadConfig({}), state_dir: join(dir, 'state') };
+  const { stateDir, request } = await fixture(t);
+  const config = { ...loadConfig({}), state_dir: stateDir };
   const store = createJobStore({ config, launch });
   setEnv(t, { FAKE_CODEX_SCENARIO: 'hang' });
   const running = await store.start({ ...request, mode: 'plan', timeout_ms: 30_000 });
@@ -316,31 +618,64 @@ test('store: a new job owns its conversation once Codex names it; edit jobs lock
 });
 
 test('store: a job cancelled before Codex starts never starts it', async (t) => {
-  const { dir, request, options } = await fixture(t);
-  const jobDir = join(dir, 'state', 'jobs', 'early-cancel');
-  await fs.mkdir(jobDir, { recursive: true });
-  const job = { job_id: 'early-cancel', created_at: Date.now() };
-  await atomicWriteJson(join(jobDir, 'meta.json'), { ...job, request: { ...request, mode: 'plan' }, runtime: { launch } });
-  await atomicWriteJson(join(jobDir, 'status.json'), { ...job, state: 'starting', mode: 'plan', cwd: dir, token: 't' });
-  await fs.writeFile(join(jobDir, 'cancel'), '');
+  const { dir, stateDir, request, options } = await fixture(t);
   setEnv(t, { FAKE_CODEX_LOG: options.env.FAKE_CODEX_LOG });
-  await supervise(jobDir);
-  assert.equal((await readJson(join(jobDir, 'result.json'))).state, 'cancelled');
-  await assert.rejects(fs.access(options.env.FAKE_CODEX_LOG));
+  for (const mode of ['plan', 'ask']) {
+    const id = `early-cancel-${mode}`;
+    const jobDir = join(stateDir, 'jobs', id);
+    await fs.mkdir(jobDir, { recursive: true });
+    const job = { job_id: id, created_at: Date.now() };
+    await atomicWriteJson(join(jobDir, 'meta.json'), { ...job, request: { ...request, mode }, runtime: { launch } });
+    await atomicWriteJson(join(jobDir, 'status.json'), { ...job, state: 'starting', mode, cwd: dir, token: 't' });
+    if (mode !== 'plan') {
+      await fs.mkdir(join(stateDir, 'locks'), { recursive: true });
+      for (const name of lockNames({ ...request, mode })) {
+        await atomicWriteJson(join(stateDir, 'locks', name), { job_id: id, pid: process.pid, token: 't', created_at: job.created_at });
+      }
+    }
+    await fs.writeFile(join(jobDir, 'cancel'), '');
+    await supervise(jobDir);
+    assert.equal((await readJson(join(jobDir, 'result.json'))).state, 'cancelled');
+    await assert.rejects(fs.access(options.env.FAKE_CODEX_LOG));
+  }
 });
 
 test('store: job files are private to the user', { skip: process.platform === 'win32' }, async (t) => {
-  const { dir, request } = await fixture(t);
-  const config = { ...loadConfig({}), state_dir: join(dir, 'state') };
+  const { stateDir, request } = await fixture(t);
+  // Pre-create state dir with overly open permissions: withStateLock must tighten it to 0700.
+  await fs.mkdir(stateDir, { mode: 0o755 });
+  await fs.chmod(stateDir, 0o755);
+  const config = { ...loadConfig({}), state_dir: stateDir };
   setEnv(t, { FAKE_CODEX_SCENARIO: 'ok' });
   const store = createJobStore({ config, launch });
-  await store.wait((await store.start(request)).job_id, { wait_ms: 15_000 });
-  assert.equal((await fs.stat(config.state_dir)).mode & 0o077, 0);
+  const started = await store.start({ ...request, mode: 'plan', idempotency_key: 'perm-test' });
+  const done = await store.wait(started.job_id, { wait_ms: 15_000 });
+  await store.markCollected(done.job_id);
+  const jobDir = join(stateDir, 'jobs', done.job_id);
+
+  // Also create a cancelled job so the cancel marker is checked.
+  process.env.FAKE_CODEX_SCENARIO = 'hang';
+  const hanging = await store.start({ ...request, mode: 'plan', timeout_ms: 30_000 });
+  t.after(async () => { await store.cancel(hanging.job_id).catch(() => {}); });
+  await store.cancel(hanging.job_id);
+  await store.wait(hanging.job_id, { wait_ms: 10_000 });
+
+  for (const d of [stateDir, join(stateDir, 'jobs'), jobDir, join(stateDir, 'locks'), join(stateDir, 'idem')]) {
+    assert.equal((await fs.stat(d)).mode & 0o077, 0, `dir not private: ${d}`);
+  }
+  for (const f of [
+    join(jobDir, 'meta.json'), join(jobDir, 'status.json'), join(jobDir, 'result.json'),
+    join(jobDir, 'events.jsonl'), join(jobDir, 'stderr.log'), join(jobDir, 'done'),
+    join(jobDir, 'collected'), join(jobDir, 'implementation_plan.md'),
+    join(stateDir, 'jobs', hanging.job_id, 'cancel'),
+  ]) {
+    assert.equal((await fs.stat(f)).mode & 0o077, 0, `file not private: ${f}`);
+  }
 });
 
 test('store: interrupted recovery and result.json precedence', async (t) => {
-  const { dir, request } = await fixture(t);
-  const config = { ...loadConfig({}), state_dir: join(dir, 'state') };
+  const { dir, stateDir, request } = await fixture(t);
+  const config = { ...loadConfig({}), state_dir: stateDir };
   const store = createJobStore({ config, launch: null });
   const id = 'dead-job', jobDir = join(config.state_dir, 'jobs', id);
   await fs.mkdir(jobDir, { recursive: true });
@@ -355,9 +690,164 @@ test('store: interrupted recovery and result.json precedence', async (t) => {
   await assert.rejects(store.status('../escape'), { code: 'not_found' });
 });
 
+test('store: interrupted recovery kills orphaned codex_pid on POSIX and strips codex_pid from public views', async (t) => {
+  const { dir, stateDir, request } = await fixture(t);
+  const config = { ...loadConfig({}), state_dir: stateDir };
+  const store = createJobStore({ config, launch });
+  setEnv(t, { FAKE_CODEX_SCENARIO: 'hang' });
+  const started = await store.start({ ...request, mode: 'plan', timeout_ms: 30_000 });
+  t.after(async () => { await store.cancel(started.job_id).catch(() => {}); });
+  assert.equal(Object.hasOwn(started, 'codex_pid'), false);
+  // Wait briefly for supervisor to persist codex_pid in status.json.
+  let rawStatus;
+  for (let i = 0; i < 40; i++) {
+    rawStatus = await readJson(join(stateDir, 'jobs', started.job_id, 'status.json'));
+    if (rawStatus?.codex_pid) break;
+    await sleep(40);
+  }
+  assert.ok(Number.isInteger(rawStatus?.codex_pid), JSON.stringify(rawStatus));
+  assert.equal(Object.hasOwn(await store.status(started.job_id), 'codex_pid'), false);
+  await store.cancel(started.job_id);
+  const cancelled = await store.wait(started.job_id, { wait_ms: 10_000 });
+  assert.equal(Object.hasOwn(cancelled, 'codex_pid'), false);
+  assert.equal(Object.hasOwn(await readJson(join(stateDir, 'jobs', started.job_id, 'result.json')), 'codex_pid'), false);
+
+  if (process.platform === 'win32') return;
+  // Simulate a crashed supervisor leaving a running fake codex behind.
+  const orphan = spawn(launch.file, [...launch.argsPrefix, 'exec', '--json', '-'], {
+    cwd: dir, env: { ...process.env, FAKE_CODEX_SCENARIO: 'hang' }, detached: true, stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  orphan.stdin.end('hi');
+  t.after(() => { try { process.kill(-orphan.pid, 'SIGKILL'); } catch {} });
+  // Also spawn an unrelated process that must NOT be killed if its pid were recycled into codex_pid.
+  const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { detached: true, stdio: 'ignore' });
+  t.after(() => { try { process.kill(-bystander.pid, 'SIGKILL'); } catch {} });
+  await sleep(100);
+  assert.equal(isAlive(orphan.pid), true);
+  assert.equal(isAlive(bystander.pid), true);
+
+  const id1 = 'dead-sup-orphan', dir1 = join(stateDir, 'jobs', id1);
+  await fs.mkdir(dir1, { recursive: true });
+  await atomicWriteJson(join(dir1, 'status.json'), {
+    job_id: id1, state: 'running', mode: 'ask', cwd: dir,
+    created_at: Date.now() - 60_000, heartbeat_at: Date.now() - 60_000, pid: 2147483647, codex_pid: orphan.pid,
+  });
+  const rec1 = await store.status(id1);
+  assert.equal(rec1.result.failure_reason, 'interrupted');
+  assert.equal(Object.hasOwn(rec1, 'codex_pid'), false);
+  for (let i = 0; i < 30 && isAlive(orphan.pid); i++) await sleep(50);
+  assert.equal(isAlive(orphan.pid), false);
+
+  const id2 = 'dead-sup-bystander', dir2 = join(stateDir, 'jobs', id2);
+  await fs.mkdir(dir2, { recursive: true });
+  await atomicWriteJson(join(dir2, 'status.json'), {
+    job_id: id2, state: 'running', mode: 'ask', cwd: dir,
+    created_at: Date.now() - 60_000, heartbeat_at: Date.now() - 60_000, pid: 2147483647, codex_pid: bystander.pid,
+  });
+  await store.status(id2);
+  assert.equal(isAlive(bystander.pid), true);
+});
+
+test('store: admission gate directory takeover, timeout and cleanup', async (t) => {
+  const { stateDir } = await fixture(t);
+  const locks = join(stateDir, 'locks');
+  const gate = join(locks, '.admission.d');
+  await fs.mkdir(gate, { recursive: true });
+  // Stale marker from a dead pid is taken over cleanly.
+  await fs.writeFile(join(gate, '2147483647-stale'), '');
+  let ran = false;
+  await withStateLock(stateDir, async () => { ran = true; });
+  assert.equal(ran, true);
+  await assert.rejects(fs.access(gate));
+
+  // Empty gate directory is also reclaimed.
+  await fs.mkdir(gate, { recursive: true });
+  ran = false;
+  await withStateLock(stateDir, async () => { ran = true; });
+  assert.equal(ran, true);
+
+  // Live holder causes state_locked after timeout and leaves no temp directories behind.
+  await fs.mkdir(gate, { recursive: true });
+  await fs.writeFile(join(gate, `${process.pid}-live`), '');
+  await assert.rejects(withStateLock(stateDir, async () => {}, { timeout_ms: 80 }), { code: 'state_locked' });
+  const remaining = await fs.readdir(locks);
+  assert.deepEqual(remaining, ['.admission.d']);
+});
+
+test('store: half-written lock file does not block start; overlapping roots and protected edit dirs are refused', async (t) => {
+  const { root, dir, stateDir, request } = await fixture(t);
+  const sub = join(dir, 'sub');
+  const sibling = join(root, 'sibling');
+  await fs.mkdir(sub);
+  await fs.mkdir(sibling);
+  const config = { ...loadConfig({}), state_dir: stateDir };
+  const store = createJobStore({ config, launch });
+
+  // D3: half-written workspace lock file is replaced atomically instead of failing with EEXIST.
+  await fs.mkdir(join(stateDir, 'locks'), { recursive: true });
+  await fs.writeFile(join(stateDir, 'locks', lockNames(request)[0]), '{"job_id":');
+  setEnv(t, { FAKE_CODEX_SCENARIO: 'ok' });
+  const ok = await store.start(request);
+  assert.equal((await store.wait(ok.job_id, { wait_ms: 15_000 })).state, 'done');
+
+  // D5: edit mode targeting stateDir is refused in store.start too.
+  await assert.rejects(store.start({ ...request, mode: 'edit', cwd: stateDir }), { code: 'invalid_params' });
+
+  // D4: overlapping roots refuse non-plan jobs, while plan is allowed.
+  process.env.FAKE_CODEX_SCENARIO = 'hang';
+  const hanging = await store.start({ ...request, mode: 'edit', cwd: dir, dirs: [sibling], timeout_ms: 30_000 });
+  t.after(async () => { await store.cancel(hanging.job_id).catch(() => {}); });
+  await assert.rejects(store.start({ ...request, mode: 'ask', cwd: sub }), (e) => e.code === 'busy_workspace' && e.message.includes(hanging.job_id));
+  await assert.rejects(store.start({ ...request, mode: 'ask', cwd: root }), (e) => e.code === 'busy_workspace' && e.message.includes(hanging.job_id));
+  await assert.rejects(store.start({ ...request, mode: 'edit', cwd: sibling }), (e) => e.code === 'busy_workspace' && e.message.includes(hanging.job_id));
+  // Plan job is allowed alongside a running edit job.
+  const planJob = await store.start({ ...request, mode: 'plan', cwd: sub, timeout_ms: 30_000 });
+  t.after(async () => { await store.cancel(planJob.job_id).catch(() => {}); });
+  await store.cancel(planJob.job_id);
+  await store.cancel(hanging.job_id);
+  await store.wait(planJob.job_id, { wait_ms: 10_000 });
+  await store.wait(hanging.job_id, { wait_ms: 10_000 });
+});
+
+test('supervisor: stops when result.json already exists; cancel during timeout kill keeps failed (timeout)', async (t) => {
+  const { dir, stateDir, request, options } = await fixture(t);
+  // D6: existing result.json means start() already reported failure.
+  const jobDir1 = join(stateDir, 'jobs', 'pre-failed');
+  await fs.mkdir(jobDir1, { recursive: true });
+  await atomicWriteJson(join(jobDir1, 'meta.json'), { job_id: 'pre-failed', created_at: Date.now(), request: { ...request, mode: 'plan' }, runtime: { launch } });
+  await atomicWriteJson(join(jobDir1, 'status.json'), { job_id: 'pre-failed', state: 'starting', mode: 'plan', cwd: dir, token: 't', created_at: Date.now() });
+  await atomicWriteJson(join(jobDir1, 'result.json'), { job_id: 'pre-failed', state: 'failed', result: { failure_reason: 'spawn_failed' } });
+  setEnv(t, { FAKE_CODEX_LOG: options.env.FAKE_CODEX_LOG });
+  await supervise(jobDir1);
+  assert.equal((await readJson(join(jobDir1, 'result.json'))).result.failure_reason, 'spawn_failed');
+  await assert.rejects(fs.access(options.env.FAKE_CODEX_LOG));
+
+  // C3 (supervisor): cancel arriving while a timed-out run is being killed leaves failed (timeout).
+  const slowKillScript = join(dir, 'ignore-sigterm.mjs');
+  await fs.writeFile(slowKillScript, `process.on('SIGTERM', () => {}); setInterval(() => {}, 1 << 30);`);
+  const jobDir2 = join(stateDir, 'jobs', 'timeout-then-cancel');
+  await fs.mkdir(jobDir2, { recursive: true });
+  const now = Date.now();
+  await atomicWriteJson(join(jobDir2, 'meta.json'), {
+    job_id: 'timeout-then-cancel', created_at: now,
+    request: { ...request, mode: 'plan', timeout_ms: 200 },
+    runtime: { launch: { file: process.execPath, argsPrefix: [slowKillScript] } },
+  });
+  await atomicWriteJson(join(jobDir2, 'status.json'), { job_id: 'timeout-then-cancel', state: 'starting', mode: 'plan', cwd: dir, token: 't', created_at: now });
+  const sup = supervise(jobDir2);
+  // Timeout fires at ~200 ms and killTree waits 500 ms grace; drop cancel at 350 ms (during kill).
+  await sleep(350);
+  await fs.writeFile(join(jobDir2, 'cancel'), '');
+  await sup;
+  const final = await readJson(join(jobDir2, 'result.json'));
+  assert.equal(final.state, 'failed', JSON.stringify(final));
+  assert.equal(final.result.failure_reason, 'timeout', JSON.stringify(final));
+  assert.match(final.result.error, /timeout_ms/);
+});
+
 test('store: conversation lock, concurrency limit and stale-lock takeover', async (t) => {
-  const { dir, request } = await fixture(t);
-  const config = { ...loadConfig({}), state_dir: join(dir, 'state'), max_concurrency: 1 };
+  const { stateDir, request } = await fixture(t);
+  const config = { ...loadConfig({}), state_dir: stateDir, max_concurrency: 1 };
   const store = createJobStore({ config, launch });
   setEnv(t, { FAKE_CODEX_SCENARIO: 'hang' });
   const req = { ...request, mode: 'plan', conversation_id: 'abcdefgh', timeout_ms: 30_000 };

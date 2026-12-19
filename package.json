@@ -1,0 +1,11 @@
+{
+  "name": "codexcli-mcp",
+  "version": "0.1.0",
+  "description": "Dependency-free MCP server for the OpenAI Codex CLI (codex) with plan / ask / edit modes, background jobs, quota checks and a completion-wake hook.",
+  "type": "module",
+  "bin": { "codexcli-mcp": "codexcli-mcp.mjs" },
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test" },
+  "license": "MIT",
+  "private": true
+}

@@ -150,7 +150,7 @@ A finished job reports `state` (`done`, `failed`, `cancelled`) and, when it fail
 - `plan` jobs return `plan` (`path`, `content`, `truncated`). The plan is also saved as
   `implementation_plan.md` in the job directory until the job is cleaned up (24 hours by default).
 - `ask` and `edit` jobs include `changes`: the files that changed during the run (via git), or `null`
-  when that could not be checked (it needs git 2.31 or newer). Jobs in different folders of one git
+  when that could not be checked (it needs git 2.32 or newer). Jobs in different folders of one git
   repository can appear in each other's `changes`.
 - `denied_actions` lists commands and MCP tool calls Codex refused (not patches).
 - `partial: true` means Codex did not finish its turn. A timed-out job can be continued with its

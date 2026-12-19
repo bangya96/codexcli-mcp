@@ -55,6 +55,10 @@ Common flags: `exec --json --color never --skip-git-repo-check --sandbox <s> --c
 - `edit` refuses any `cwd` or `dirs` overlapping the state directory or Codex home. Do not keep
   `CODEXCLI_MCP_STATE_DIR` in a temp directory, because `edit` jobs can write there.
 - `timeout_ms` covers the Codex run, with git snapshots before and after it on top.
+- Snapshots run outside the sandbox, so repository config must not be able to start a program (filters,
+  hooks, fsmonitor). `status` and `diff` use a private git directory in the job folder that borrows the
+  repository's index and objects and copies only a few harmless `core.*` values. Listing and disabling
+  the repository's filters by name is not enough: names can be empty, and config can change in between.
 - `denied_actions` covers commands and MCP tool calls (not patches).
 - `ask` keeps the workspace lock so that `changes` is not blamed on a neighbouring `edit` job; jobs
   in different folders of one git repository can still appear in each other's `changes`.

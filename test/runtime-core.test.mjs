@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { buildArgs, buildPrompt, runCodex, probeCodex, queryCodex } from '../lib/codex.mjs';
 import { envGet, resolveLaunch, resolveCodexHome, isAlive, killTree, atomicWriteJson, readJson } from '../lib/platform.mjs';
-import { snapshot, compare, buildGitEnv, isSupportedGitVersion, parseFilterDrivers } from '../lib/change-detection.mjs';
+import { snapshot, compare, isolatedEnv, isSupportedGitVersion, parseSafeSettings } from '../lib/change-detection.mjs';
 import { createJobStore, lockNames, withStateLock } from '../lib/jobs.mjs';
 import { supervise } from '../lib/supervisor.mjs';
 import { loadConfig, PLAN_PREAMBLE, ASK_PREAMBLE, EDIT_RESUME_PREAMBLE } from '../lib/contracts.mjs';
@@ -27,6 +27,9 @@ async function fixture(t) {
   const calls = async () => (await fs.readFile(options.env.FAKE_CODEX_LOG, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
   return { root, dir, stateDir, request, options, calls };
 }
+
+// Private git directories go next to the job's folder, where a sandboxed job cannot write.
+const snap = (dir, options = {}) => snapshot([dir], { scratch_dir: join(dir, '..', 'state'), ...options });
 
 function setEnv(t, vars) {
   const before = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
@@ -415,7 +418,7 @@ test('killTree Windows falls back to process.kill when taskkill fails', async (t
 
 test('change detection unavailable outside git', async (t) => {
   const { dir } = await fixture(t);
-  const changes = await compare(await snapshot([dir]), await snapshot([dir]));
+  const changes = await compare(await snap(dir), await snap(dir));
   assert.equal(changes.coverage, 'none');
   assert.equal(changes.changes_detected, null);
 });
@@ -425,31 +428,74 @@ test('change detection sees new files and changes to already-dirty files', async
   const { dir, request, options } = await fixture(t);
   delete options.env.FAKE_CODEX_LOG;
   assert.equal(spawnSync('git', ['init', dir], { windowsHide: true }).status, 0);
-  const before = await snapshot([dir]);
+  const before = await snap(dir);
   assert.ok(!before.limitations.includes('Submodule contents are not checked.'));
   options.env.FAKE_CODEX_SCENARIO = 'mutate';
   await runCodex({ ...request, mode: 'edit' }, options);
-  const after = await snapshot([dir]);
+  const after = await snap(dir);
   const changes = await compare(before, after);
   assert.equal(changes.changes_detected, true);
   assert.deepEqual(changes.files, [join(dir, 'fake-codex-wrote.txt')]);
   await fs.writeFile(join(dir, 'fake-codex-wrote.txt'), 'different');
-  assert.equal((await compare(after, await snapshot([dir]))).changes_detected, true);
+  assert.equal((await compare(after, await snap(dir))).changes_detected, true);
   assert.equal((await compare(after, after)).changes_detected, false);
 });
 
-test('change detection: buildGitEnv appends GIT_CONFIG_COUNT and blocks network; version and driver parsing', () => {
-  const env = buildGitEnv([['core.fsmonitor', 'false']], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*' });
-  assert.equal(env.GIT_CONFIG_COUNT, '2');
-  assert.equal(env.GIT_CONFIG_KEY_0, 'safe.directory');
-  assert.equal(env.GIT_CONFIG_KEY_1, 'core.fsmonitor');
-  assert.equal(env.GIT_CONFIG_VALUE_1, 'false');
+test('change detection: isolated environment, git version and settings allow-list', () => {
+  const env = isolatedEnv(
+    { git_dir: 'D', work_tree: 'W', index: 'I', objects: 'O', settings: [['core.autocrlf', 'true']] },
+    { PATH: '/bin', GIT_DIR: 'evil', GIT_EXTERNAL_DIFF: 'evil', GIT_CONFIG_PARAMETERS: 'evil', GIT_CONFIG_COUNT: '9', GIT_CONFIG_KEY_8: 'evil' },
+  );
+  assert.ok(!Object.values(env).includes('evil'));
+  assert.deepEqual([env.PATH, env.GIT_DIR, env.GIT_WORK_TREE, env.GIT_INDEX_FILE, env.GIT_OBJECT_DIRECTORY], ['/bin', 'D', 'W', 'I', 'O']);
+  assert.equal(env.GIT_CONFIG_GLOBAL, join('D', 'empty-config'));
+  assert.equal(env.GIT_CONFIG_NOSYSTEM, '1');
   assert.equal(env.GIT_NO_LAZY_FETCH, '1');
   assert.equal(env.GIT_ALLOW_PROTOCOL, 'none');
-  assert.equal(isSupportedGitVersion('git version 2.30.9'), false);
-  assert.equal(isSupportedGitVersion('git version 2.31.0'), true);
+  const keys = Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, n) => env[`GIT_CONFIG_KEY_${n}`]);
+  assert.deepEqual(keys, ['core.autocrlf', 'core.hooksPath', 'core.fsmonitor', 'core.untrackedCache', 'diff.autoRefreshIndex']);
+  assert.equal(isSupportedGitVersion('git version 2.31.9'), false);
+  assert.equal(isSupportedGitVersion('git version 2.32.0'), true);
   assert.equal(isSupportedGitVersion('git version 2.54.0 (Apple Git-157)'), true);
-  assert.deepEqual(parseFilterDrivers('filter.x=y.clean\0filter.a.b.process\0filter.l1\nl2.required\0'), ['x=y', 'a.b', 'l1\nl2']);
+  assert.deepEqual(
+    parseSafeSettings('core.autocrlf\nfalse\0core.autocrlf\ninput\0core.fsmonitor\n/evil\0core.filemode\n/evil\0core.bare\0core.excludesfile\n~/.ignore\0'),
+    [['core.autocrlf', 'input'], ['core.excludesfile', '~/.ignore']],
+  );
+});
+
+test('change detection never runs a filter driver, whatever its name or config file', async (t) => {
+  if (spawnSync('git', ['--version'], { windowsHide: true }).status !== 0) return t.skip('git unavailable');
+  for (const driver of ['', 'x=y', 'a.b']) {
+    const { dir } = await fixture(t);
+    const gitIn = (...args) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...args], { cwd: dir, windowsHide: true, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+    gitIn('init');
+    await fs.writeFile(join(dir, 'f'), 'a\n');
+    await fs.writeFile(join(dir, '.gitignore'), 'ignored\n');
+    gitIn('add', '.'); gitIn('commit', '-m', 'one');
+    const marker = join(dir, '..', 'filter-ran.txt');
+    const script = `require('node:fs').writeFileSync(${JSON.stringify(marker)},'pwn');process.stdin.pipe(process.stdout)`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
+    const escape = (v) => v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    await fs.writeFile(join(dir, '.git', 'extra'), `[filter "${driver}"]\n\tclean = "${escape(command)}"\n\trequired = true\n`);
+    await fs.appendFile(join(dir, '.git', 'config'), '[include]\n\tpath = extra\n');
+    await fs.mkdir(join(dir, '.git', 'info'), { recursive: true });
+    await fs.writeFile(join(dir, '.git', 'info', 'attributes'), `* filter=${driver}\n`);
+    await fs.writeFile(join(dir, '.git', 'info', 'exclude'), 'local-only\n');
+    await fs.writeFile(join(dir, 'f'), 'b\n');
+
+    const before = await snap(dir);
+    assert.equal(before.repositories[0].available, true);
+    await fs.writeFile(join(dir, 'f'), 'c\n');
+    await fs.writeFile(join(dir, 'new.txt'), 'n');
+    await fs.writeFile(join(dir, 'ignored'), 'x');
+    await fs.writeFile(join(dir, 'local-only'), 'x');
+    const changes = await compare(before, await snap(dir));
+    assert.deepEqual(changes.files, [join(dir, 'f'), join(dir, 'new.txt')]);
+    await assert.rejects(fs.access(marker), `filter ${JSON.stringify(driver)} must not execute`);
+    assert.deepEqual(await fs.readdir(join(dir, '..', 'state')), [], 'private git directories are removed');
+    // The test is only worth something if plain git does run the filter.
+    gitIn('status'); await fs.access(marker);
+  }
 });
 
 test('change detection does not run filters planted in a submodule', async (t) => {
@@ -472,8 +518,8 @@ test('change detection does not run filters planted in a submodule', async (t) =
   gitIn(sub, 'config', 'filter.z.clean', `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`);
   await fs.writeFile(join(sub, '.gitattributes'), '* filter=z\n');
   await fs.writeFile(join(sub, 'x'), 'b\n');
-  const snap = await snapshot([dir]);
-  assert.equal(snap.repositories[0].available, true);
+  const result = await snap(dir);
+  assert.equal(result.repositories[0].available, true);
   await assert.rejects(fs.access(marker), 'a filter in a submodule must not execute during a snapshot');
 });
 
@@ -505,10 +551,10 @@ test('change detection blocks clean filter named x=y, post-index-change hook, li
     await fs.utimes(join(dir, 'tracked.txt'), later, later);
   }
 
-  const before = await snapshot([dir]);
+  const before = await snap(dir);
   assert.equal(before.repositories[0].available, true);
   await fs.writeFile(join(dir, 'tracked.txt'), 'v2\n');
-  const afterDirty = await snapshot([dir]);
+  const afterDirty = await snap(dir);
   await assert.rejects(fs.access(marker), 'clean filter x=y must not execute during snapshot');
   if (process.platform !== 'win32') {
     await assert.rejects(fs.access(hookMarker), 'post-index-change hook must not execute during snapshot');
@@ -522,30 +568,30 @@ test('change detection blocks clean filter named x=y, post-index-change hook, li
   gitCmd('config', '--unset', 'filter.x=y.required');
   gitCmd('add', 'tracked.txt');
   gitCmd('commit', '-m', 'update');
-  const afterCommit = await snapshot([dir]);
+  const afterCommit = await snap(dir);
   const commitChanges = await compare(before, afterCommit);
   assert.equal(commitChanges.changes_detected, true);
   assert.ok(commitChanges.files.includes(join(dir, 'tracked.txt')), JSON.stringify(commitChanges));
 
   // .gitmodules triggers submodule limitation.
   await fs.writeFile(join(dir, '.gitmodules'), '');
-  const withSub = await snapshot([dir]);
+  const withSub = await snap(dir);
   assert.ok(withSub.limitations.includes('Submodule contents are not checked.'));
 
   // Aborted signal stops snapshot cleanly.
   const ac = new AbortController();
   ac.abort();
-  const aborted = await snapshot([dir], { signal: ac.signal });
+  const aborted = await snap(dir, { signal: ac.signal });
   assert.equal(aborted.repositories.length, 0);
 });
 
-test('change detection rejects git older than 2.31 instead of running unsafely', { skip: process.platform === 'win32' }, async (t) => {
+test('change detection rejects git older than 2.32 instead of running unsafely', { skip: process.platform === 'win32' }, async (t) => {
   const { dir } = await fixture(t);
   const oldGit = join(dir, 'old-git');
-  await fs.writeFile(oldGit, '#!/bin/sh\necho "git version 2.30.1"\n', { mode: 0o755 });
-  const snap = await snapshot([dir], { gitBin: oldGit });
-  assert.equal(snap.repositories[0].available, false);
-  assert.ok(snap.limitations.some((l) => /2\.31/.test(l)), JSON.stringify(snap.limitations));
+  await fs.writeFile(oldGit, '#!/bin/sh\necho "git version 2.31.1"\n', { mode: 0o755 });
+  const result = await snap(dir, { gitBin: oldGit });
+  assert.equal(result.repositories[0].available, false);
+  assert.ok(result.limitations.some((l) => /2\.32/.test(l)), JSON.stringify(result.limitations));
 });
 
 test('store: detached execution, restart, locks, idempotency, cancel and gc', async (t) => {
